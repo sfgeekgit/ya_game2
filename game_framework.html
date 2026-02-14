@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Game Framework</title>
+</head>
+<body>
+  <div id="game-container">
+    <!-- Title Screen -->
+    <div id="title-screen" onclick="if(state.flags.titleScreenShown) startGame();" style="cursor: pointer;">
+      <h2>Your Game Title</h2>
+      <div class="press-any-key">PRESS 1 TO START</div>
+      <div id="title-art"></div>
+      v1.0
+    </div>
+
+    <!-- Game Screen -->
+    <div id="game-screen">
+      <div id="game-content">
+        <div id="hud">
+          <div id="hud-time"></div>
+          <div id="hud-energy">
+            <div class="energy-bar" id="energy-bar"></div>
+          </div>
+        </div>
+
+        <div id="location-name"></div>
+        <div id="description"></div>
+        <div id="announcement"></div>
+        <div id="action-message"></div>
+        <div id="options"></div>
+        <div id="inventory"></div>
+        <div id="quest-status"></div>
+      </div>
+
+      <div id="game-over" onclick="if(state.gameOver) location.reload();" style="cursor: pointer;">
+        <h2 id="game-over-title"></h2>
+        <div id="game-over-message"></div>
+        <div class="press-any-key" style="margin-top: 20px;">PRESS 1 TO PLAY AGAIN</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ========================================
+    // GAME CONTENT DATA
+    // ========================================
+    // This section contains all the content that players see.
+    // Modify this section to create your own game!
+
+    /*
+    =============================================
+    LOCATIONS
+    =============================================
+    Each location is an object with:
+    - name: Display name shown to player
+    - desc: Description text (can be a string or function that returns a string)
+    - exits: Object mapping direction names to target location IDs
+    - npcs: Array of NPC IDs present (can be function for dynamic NPCs)
+    - actions: Array of location-specific actions (optional)
+
+    Add new locations by adding new properties to this object.
+    */
+    const LOCATIONS = {
+      start: {
+        name: 'Starting Room',
+        desc: `You are in a simple room. This is where your adventure begins.
+
+There's a door to the EAST leading to another room.`,
+        exits: {
+          east: 'middle_room'
+        },
+        npcs: ['guide']  // This NPC is always here
+      },
+
+      middle_room: {
+        name: 'Middle Room',
+        desc: function() {
+          // Example of dynamic description based on quest status
+          if (state.quests.example_quest.completed) {
+            return `You're in the middle room. The helpful person has left, satisfied with your help.
+
+There are exits to the EAST and WEST.`;
+          } else {
+            return `You're in the middle room. There's a helpful person here who needs assistance.
+
+There are exits to the EAST and WEST.`;
+          }
+        },
+        exits: {
+          east: 'end_room',
+          west: 'start'
+        },
+        npcs: function() {
+          // Example of dynamic NPCs - only show if quest not completed
+          if (!state.quests.example_quest.completed) {
+            return ['helper'];
+          }
+          return [];
+        }
+      },
+
+      end_room: {
+        name: 'End Room',
+        desc: `You've reached the final room. Congratulations!
+
+There's an exit to the WEST.`,
+        exits: {
+          west: 'middle_room'
+        },
+        actions: function() {
+          // Only show the special item if the quest is active
+          if (state.quests.example_quest.accepted && !hasItem('quest_item')) {
+            return [{ text: 'Take the special item', handler: 'takeSpecialItem' }];
+          }
+          return [];
+        }
+      }
+    };
+
+    /*
+    =============================================
+    NPCS (Non-Player Characters)
+    =============================================
+    Each NPC has:
+    - name: Display name
+    - actions: Array of action objects with 'text' and 'handler'
+              Can be a function for dynamic actions
+
+    Add new NPCs by adding new properties to this object.
+    */
+    const NPCS = {
+      guide: {
+        name: 'Friendly Guide',
+        actions: [
+          { text: 'Talk to guide', handler: 'talkToGuide' },
+          { text: 'Ask for advice', handler: 'askAdvice' }
+        ]
+      },
+
+      helper: {
+        name: 'Helpful Person',
+        actions: function() {
+          const actions = [
+            { text: 'Talk to helper', handler: 'talkToHelper' }
+          ];
+          // Example: Show quest-related action only if quest is accepted
+          if (state.quests.example_quest.accepted && hasItem('quest_item')) {
+            actions.push({ text: 'Give the quest item', handler: 'completeQuest' });
+          }
+          return actions;
+        }
+      }
+    };
+
+    /*
+    =============================================
+    ITEMS
+    =============================================
+    Define all items that can be in the inventory.
+    Each item has:
+    - name: Display name
+    - type: Category (drink, quest, tool, etc.)
+    - drunkBoost: How much it affects the drunk meter (for drinks)
+    */
+    const ITEMS = {
+      food: {
+        name: 'Food',
+        type: 'consumable',
+        energyBoost: 8
+      },
+      quest_item: {
+        name: 'Quest Item',
+        type: 'quest'
+      },
+      special_item: {
+        name: 'Special Item',
+        type: 'treasure'
+      }
+    };
+
+    // ========================================
+    // GAME STATE
+    // ========================================
+    // Initial game state - modify starting values as needed
+    const MAX_ENERGY = 40;          // Maximum energy level
+    const MINUTES_PER_TURN = 5;     // How many minutes pass per action
+    const END_TIME_MINUTES = 300;   // Game ends after this many minutes (300 = 5 hours)
+
+    let state = {
+      location: 'start',            // Starting location ID
+      time: 0,                      // Minutes elapsed since game start
+      energy: 4,                    // Starting energy level
+      turn: 0,                      // Turn counter
+      inventory: ['food'],          // Starting inventory items
+      actionMessage: '',            // Current action feedback message
+      announcement: '',             // Special announcements
+      visitedLocations: new Set(['start']),  // Tracks discovered locations
+      gameOver: false,
+
+      /*
+      FLAGS - Track various game states
+      Add custom flags as needed for your game logic
+      */
+      flags: {
+        gameStarted: false,
+        titleScreenShown: true
+      },
+
+      /*
+      QUESTS - Define quest progress tracking
+      Add new quest objects as needed
+      Each quest can track: accepted, completed, and custom progress properties
+      */
+      quests: {
+        example_quest: {
+          accepted: false,
+          completed: false
+        }
+      }
+    };
+
+    // ========================================
+    // GAME ENGINE - CORE FUNCTIONS
+    // ========================================
+    // You generally don't need to modify code below this line
+    // unless you want to change game mechanics
+
+    function startGame() {
+      if (!state.flags.gameStarted) {
+        state.flags.gameStarted = true;
+        document.getElementById('title-screen').style.display = 'none';
+        document.getElementById('game-screen').style.display = 'block';
+        render();
+      }
+    }
+
+    function render() {
+      if (state.gameOver) {
+        showGameOver();
+        return;
+      }
+
+      const loc = LOCATIONS[state.location];
+
+      // Update HUD
+      const hours = Math.floor(state.time / 60) + 21;  // Starts at 9 PM (21:00)
+      const minutes = state.time % 60;
+      const displayHour = hours > 24 ? hours - 24 : hours;
+      const ampm = hours >= 24 ? 'AM' : 'PM';
+      const displayHour12 = displayHour > 12 ? displayHour - 12 : displayHour;
+      document.getElementById('hud-time').textContent =
+        `Time: ${displayHour12}:${minutes.toString().padStart(2, '0')} ${ampm}`;
+
+      // Update energy bar
+      const energyBar = document.getElementById('energy-bar');
+      energyBar.innerHTML = '';
+      for (let i = 0; i < MAX_ENERGY; i++) {
+        const pip = document.createElement('div');
+        pip.className = 'energy-pip';
+        if (i < state.energy) {
+          pip.className += ' filled';
+          pip.textContent = '█';
+        }
+        energyBar.appendChild(pip);
+      }
+
+      // Update location
+      document.getElementById('location-name').textContent = loc.name;
+
+      // Get description (handle both string and function)
+      const desc = typeof loc.desc === 'function' ? loc.desc() : loc.desc;
+      document.getElementById('description').textContent = desc;
+
+      // Update announcements
+      const announcementDiv = document.getElementById('announcement');
+      if (state.announcement) {
+        announcementDiv.textContent = state.announcement;
+        announcementDiv.style.display = 'block';
+      } else {
+        announcementDiv.style.display = 'none';
+      }
+
+      // Update action message
+      const actionDiv = document.getElementById('action-message');
+      if (state.actionMessage) {
+        actionDiv.textContent = state.actionMessage;
+        actionDiv.style.display = 'block';
+      } else {
+        actionDiv.style.display = 'none';
+      }
+
+      // Update inventory
+      const inventoryDiv = document.getElementById('inventory');
+      if (state.inventory.length > 0) {
+        const itemCounts = {};
+        state.inventory.forEach(item => {
+          itemCounts[item] = (itemCounts[item] || 0) + 1;
+        });
+        const itemList = Object.entries(itemCounts)
+          .map(([item, count]) => {
+            const itemName = ITEMS[item].name;
+            return count > 1 ? `${itemName} (${count})` : itemName;
+          })
+          .join(', ');
+        inventoryDiv.textContent = `Inventory: ${itemList}`;
+      } else {
+        inventoryDiv.textContent = 'Inventory: Empty';
+      }
+
+      // Update quest status
+      const questStatus = getQuestStatusText();
+      const questDiv = document.getElementById('quest-status');
+      if (questStatus) {
+        questDiv.textContent = questStatus;
+        questDiv.style.display = 'block';
+      } else {
+        questDiv.style.display = 'none';
+      }
+
+      // Render options
+      renderOptions();
+    }
+
+    function renderOptions() {
+      const actions = getAvailableActions();
+      currentActions = actions;  // Update current actions for executeAction()
+      const optionsDiv = document.getElementById('options');
+      optionsDiv.innerHTML = '';
+
+      // Clear keyboard mapping
+      keyToActionMap = {};
+
+      // Separate movement from other actions
+      const movementActions = [];
+      const otherActions = [];
+
+      actions.forEach((action, index) => {
+        if (action.type === 'move') {
+          movementActions.push({ action, index });
+        } else {
+          otherActions.push({ action, index });
+        }
+      });
+
+      // Sort movement actions to put 'enter' first if present
+      movementActions.sort((a, b) => {
+        const aIsEnter = a.action.type === 'move' && a.action.direction === 'enter';
+        const bIsEnter = b.action.type === 'move' && b.action.direction === 'enter';
+        const aIsMove = a.action.type === 'move';
+        const bIsMove = b.action.type === 'move';
+
+        if (aIsEnter) return -1;
+        if (bIsEnter) return 1;
+        if (aIsMove && !bIsMove) return 1;
+        if (!aIsMove && bIsMove) return -1;
+        return 0;
+      });
+
+      let numberKeyIndex = 1;
+
+      // Render movement actions in WASD layout
+      if (movementActions.length > 0) {
+        const wasdGrid = document.createElement('div');
+        wasdGrid.className = 'wasd-grid';
+
+        const directionMap = {};
+        movementActions.forEach(({ action, index }) => {
+          const movementKey = getKeyForMovement(action.direction);
+          if (movementKey) {
+            directionMap[movementKey] = { action, index };
+          }
+        });
+
+        const layout = [
+          [null, 'W', null],
+          ['A', null, 'D'],
+          [null, 'S', null]
+        ];
+
+        layout.forEach(row => {
+          const rowDiv = document.createElement('div');
+          rowDiv.className = 'wasd-row';
+
+          row.forEach(key => {
+            if (key && directionMap[key]) {
+              const { action, index } = directionMap[key];
+              const keyValue = key.toLowerCase();
+              keyToActionMap[keyValue] = index;
+
+              const div = document.createElement('div');
+              div.className = 'option option-movement wasd-key';
+              div.innerHTML = `<span class="option-number">${key})</span>${action.text}`;
+              div.onclick = () => executeAction(index);
+              rowDiv.appendChild(div);
+            } else {
+              const spacer = document.createElement('div');
+              spacer.className = 'wasd-spacer';
+              rowDiv.appendChild(spacer);
+            }
+          });
+
+          wasdGrid.appendChild(rowDiv);
+        });
+
+        optionsDiv.appendChild(wasdGrid);
+      }
+
+      // Render other actions (numbered)
+      otherActions.forEach(({ action, index }) => {
+        const div = document.createElement('div');
+        div.className = 'option';
+
+        const keyValue = numberKeyIndex.toString();
+        keyToActionMap[keyValue] = index;
+
+        div.innerHTML = `<span class="option-number">${numberKeyIndex})</span>${action.text}`;
+        div.onclick = () => executeAction(index);
+        optionsDiv.appendChild(div);
+        numberKeyIndex++;
+      });
+    }
+
+    function getKeyForMovement(direction) {
+      const keyMap = {
+        north: 'W', up: 'W',
+        south: 'S', down: 'S',
+        west: 'A',
+        east: 'D',
+        enter: 'W'
+      };
+      return keyMap[direction];
+    }
+
+    function getAvailableActions() {
+      const actions = [];
+      const loc = LOCATIONS[state.location];
+
+      // Add movement options
+      if (loc.exits) {
+        for (const [direction, targetLoc] of Object.entries(loc.exits)) {
+          let text = '';
+          if (direction === 'enter') text = 'Enter';
+          else if (direction === 'leave') text = 'Leave';
+          else if (direction === 'up') text = 'Climb up';
+          else if (direction === 'down') text = 'Climb down';
+          else text = `Go ${direction}\n(${LOCATIONS[targetLoc].name})`;
+
+          actions.push({
+            type: 'move',
+            direction: direction,
+            target: targetLoc,
+            text: text
+          });
+        }
+      }
+
+      // Add NPC interactions
+      const npcs = typeof loc.npcs === 'function' ? loc.npcs() : loc.npcs;
+      if (npcs && npcs.length > 0) {
+        npcs.forEach(npcId => {
+          const npc = NPCS[npcId];
+          const npcActions = typeof npc.actions === 'function' ? npc.actions() : npc.actions;
+          npcActions.forEach(action => {
+            actions.push({
+              type: 'npc',
+              npcId: npcId,
+              handler: action.handler,
+              text: action.text
+            });
+          });
+        });
+      }
+
+      // Add location-specific actions
+      if (loc.actions) {
+        const locActions = typeof loc.actions === 'function' ? loc.actions() : loc.actions;
+        locActions.forEach(action => {
+          actions.push({
+            type: 'location',
+            handler: action.handler,
+            text: action.text
+          });
+        });
+      }
+
+      // Add food actions
+      const foodCount = state.inventory.filter(i => i === 'food').length;
+      if (foodCount > 0) {
+        actions.push({
+          type: 'item',
+          handler: 'eatFood',
+          text: `Eat food (you have ${foodCount})`
+        });
+      }
+
+      return actions;
+    }
+
+    let keyToActionMap = {};
+    let currentActions = [];
+
+    function executeAction(index) {
+      const action = currentActions[index];
+      if (!action) return;
+
+      state.actionMessage = '';
+      state.announcement = '';
+
+      if (action.type === 'move') {
+        state.location = action.target;
+        state.visitedLocations.add(action.target);
+        advanceTurn();
+      } else if (action.type === 'npc') {
+        handleNPCAction(action.handler);
+      } else if (action.type === 'location') {
+        handleLocationAction(action.handler);
+      } else if (action.type === 'item') {
+        handleItemAction(action.handler);
+      }
+    }
+
+    // Store actions for keyboard access
+    window.addEventListener('DOMContentLoaded', () => {
+      document.addEventListener('keydown', (e) => {
+        if (!state.flags.gameStarted && state.flags.titleScreenShown && e.key === '1') {
+          startGame();
+          return;
+        }
+
+        if (state.gameOver && e.key === '1') {
+          location.reload();
+          return;
+        }
+
+        if (!state.flags.gameStarted || state.gameOver) return;
+
+        const key = e.key.toLowerCase();
+        if (keyToActionMap[key] !== undefined) {
+          executeAction(keyToActionMap[key]);
+          e.preventDefault();
+        }
+      });
+
+      // Initialize
+      currentActions = getAvailableActions();
+    });
+
+    function advanceTurn() {
+      state.turn++;
+      state.time += MINUTES_PER_TURN;
+      state.energy = Math.max(0, state.energy - 1);  // Slowly lose energy
+
+      checkTimeEvents();
+      checkGameOver();
+      render();
+    }
+
+    function checkTimeEvents() {
+      // Add time-based events here
+      // Example: state.announcement = 'Something happens at this time!';
+    }
+
+    function checkGameOver() {
+      if (state.energy <= 0) {
+        endGame('Game Over - Out of Energy!',
+          `You ran out of energy. Game ended after ${state.turn} turns.`);
+        return;
+      }
+
+      if (state.energy >= MAX_ENERGY) {
+        endGame('Game Over - Too Full!',
+          `You ate too much and can't continue after ${state.turn} turns.`);
+        return;
+      }
+
+      if (state.time >= END_TIME_MINUTES) {
+        endGame('You Win!',
+          `You survived the entire game! ${state.turn} turns completed.`);
+        return;
+      }
+    }
+
+    function endGame(title, message) {
+      state.gameOver = true;
+      state.gameOverMessage = message;
+      document.getElementById('game-over-title').textContent = title;
+      document.getElementById('game-over-message').textContent = message;
+      render();
+    }
+
+    function showGameOver() {
+      document.getElementById('game-content').style.display = 'none';
+      document.getElementById('game-over').style.display = 'block';
+    }
+
+    // ========================================
+    // QUEST HELPER FUNCTIONS
+    // ========================================
+
+    function hasItem(itemName) {
+      return state.inventory.includes(itemName);
+    }
+
+    function addItem(itemName) {
+      state.inventory.push(itemName);
+    }
+
+    function removeItem(itemName) {
+      const index = state.inventory.indexOf(itemName);
+      if (index !== -1) {
+        state.inventory.splice(index, 1);
+      }
+    }
+
+    function getQuestStatusText() {
+      const activeQuests = [];
+
+      if (state.quests.example_quest.accepted && !state.quests.example_quest.completed) {
+        if (hasItem('quest_item')) {
+          activeQuests.push('Return quest item to helper');
+        } else {
+          activeQuests.push('Find the quest item');
+        }
+      }
+
+      if (activeQuests.length === 0) {
+        return '';
+      } else if (activeQuests.length === 1) {
+        return 'Quest: ' + activeQuests[0];
+      } else {
+        return 'Quests: ' + activeQuests.map((q, i) => `(${i + 1}) ${q}`).join(' | ');
+      }
+    }
+
+    function getDiscoveredLocations() {
+      return state.visitedLocations.size;
+    }
+
+    // ========================================
+    // ACTION HANDLERS
+    // ========================================
+    /*
+    Define handlers for NPC interactions, location actions, and item use.
+    Each handler should update state and call either render() or advanceTurn().
+
+    Convention:
+    - Call render() if time shouldn't pass (just talking)
+    - Call advanceTurn() if time should pass (doing something)
+    */
+
+    function handleNPCAction(handler) {
+      if (handler === 'talkToGuide') {
+        state.actionMessage = 'The guide says: "Welcome! Explore the rooms and complete quests. Your energy decreases each turn, so eat food to maintain it. Don\'t run out of energy or eat too much!"';
+        render();  // Just talking, no time passes
+      }
+      else if (handler === 'askAdvice') {
+        state.actionMessage = 'The guide says: "Head north to find someone who needs help. Look for items to collect!"';
+        render();
+      }
+      else if (handler === 'talkToHelper') {
+        if (!state.quests.example_quest.accepted) {
+          state.actionMessage = 'The helper says: "I lost my special item! Can you find it for me? I think it\'s in the end room."\n\n[Quest accepted: Find the quest item]';
+          state.quests.example_quest.accepted = true;
+        } else if (!state.quests.example_quest.completed) {
+          state.actionMessage = 'The helper says: "Please find my quest item in the end room!"';
+        } else {
+          state.actionMessage = 'The helper says: "Thank you so much for your help!"';
+        }
+        render();
+      }
+      else if (handler === 'completeQuest') {
+        state.actionMessage = 'You give the quest item to the helper. They smile gratefully!\n\n[Quest completed!]';
+        removeItem('quest_item');
+        state.quests.example_quest.completed = true;
+        state.energy = Math.min(state.energy + 5, MAX_ENERGY - 1);  // Reward
+        advanceTurn();
+      }
+    }
+
+    function handleLocationAction(handler) {
+      if (handler === 'takeSpecialItem') {
+        if (hasItem('quest_item')) {
+          state.actionMessage = 'You already took the quest item.';
+          render();
+        } else {
+          state.actionMessage = 'You pick up the quest item. This might be useful!';
+          addItem('quest_item');
+          advanceTurn();
+        }
+      }
+    }
+
+    function handleItemAction(handler) {
+      if (handler === 'eatFood') {
+        const item = ITEMS.food;
+        state.energy = Math.min(state.energy + item.energyBoost, MAX_ENERGY - 1);
+        removeItem('food');
+        state.actionMessage = 'You eat the food. You feel energized.';
+        advanceTurn();
+      }
+    }
+
+    // ========================================
+    // TITLE ART DISPLAY
+    // ========================================
+
+    // Replace with your base64 image data URL
+    const TITLE_ART_BASE64 = "";
+
+    function displayTitleArt() {
+      const artDiv = document.getElementById('title-art');
+      if (TITLE_ART_BASE64) {
+        artDiv.innerHTML = `<img src="${TITLE_ART_BASE64}" alt="Title Art" style="max-width: 100%; height: auto; margin: 20px 0;">`;
+      }
+    }
+
+    displayTitleArt();
+  </script>
+
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background-color: #000000;
+      color: #00ff00;
+      font-family: 'Courier New', monospace;
+      line-height: 1.6;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+
+    #game-container {
+      max-width: 800px;
+      width: 100%;
+      position: relative;
+      z-index: 3;
+    }
+
+    #title-screen {
+      text-align: center;
+      padding: 40px 20px;
+      background-color: #000000;
+      border: 2px solid #00ff00;
+    }
+
+    #title-screen h2 {
+      font-size: 2.5em;
+      color: #00ff00;
+      margin-bottom: 30px;
+      text-shadow: 0 0 10px rgba(0, 255, 0, 0.7);
+      letter-spacing: 2px;
+    }
+
+    .press-any-key {
+      color: #00ff00;
+      font-size: 1.2em;
+      margin-top: 30px;
+      animation: blink 1.5s infinite;
+    }
+
+    @keyframes blink {
+      0%, 50%, 100% { opacity: 1; }
+      25%, 75% { opacity: 0.3; }
+    }
+
+    #game-screen {
+      display: none;
+    }
+
+    #game-content {
+      background-color: #000000;
+      border: 2px solid #00ff00;
+      padding: 20px;
+    }
+
+    #hud {
+      background-color: #000000;
+      padding-right: 15px;
+      padding-left: 15px;
+    }
+
+    #hud-time {
+      color: #00ff00;
+      text-align: right;
+    }
+
+    .energy-bar {
+      display: flex;
+      gap: 2px;
+      margin-bottom: 5px;
+    }
+
+    .energy-pip {
+      width: 20px;
+      height: 20px;
+      background-color: #000000;
+      border: 1px solid #00ff00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: bold;
+      color: #00ff00;
+    }
+
+    .energy-pip.filled {
+      background-color: #00ff00;
+      box-shadow: 0 0 5px rgba(0, 255, 0, 0.7);
+    }
+
+    #location-name {
+      font-size: 1.5em;
+      color: #00ff00;
+      margin-bottom: -10px;
+      text-align: center;
+    }
+
+    #description {
+      background-color: #000000;
+      padding: 15px;
+      margin-bottom: 20px;
+      border: 1px solid #00ff00;
+      min-height: 100px;
+      white-space: pre-wrap;
+      color: #00ff00;
+    }
+
+    #announcement {
+      background-color: #002200;
+      padding: 12px 15px;
+      margin-bottom: 15px;
+      border: 2px solid #00ff00;
+      white-space: pre-wrap;
+      color: #00ff00;
+      font-size: 1.15em;
+      font-weight: bold;
+      text-align: center;
+      display: none;
+    }
+
+    #action-message {
+      background-color: #000000;
+      padding: 10px 15px;
+      margin-bottom: 10px;
+      border-left: 3px solid #00ff00;
+      white-space: pre-wrap;
+      color: #00ff00;
+      font-size: 1.1em;
+    }
+
+    #quest-status {
+      background-color: #001a00;
+      padding: 8px 12px;
+      margin-top: 15px;
+      border-left: 2px solid #00aa00;
+      color: #00aa00;
+      font-size: 0.9em;
+      font-style: italic;
+      display: none;
+    }
+
+    #inventory {
+      background-color: #000000;
+      padding: 10px 15px;
+      margin-bottom: 20px;
+      border: 1px solid #00ff00;
+      color: #00ff00;
+      font-size: 0.9em;
+    }
+
+    #options {
+      background-color: #000000;
+      padding: 15px;
+      padding-top: 0px;
+    }
+
+    .option {
+      padding: 10px;
+      margin-bottom: 8px;
+      background-color: #001100;
+      border-left: 3px solid #00ff00;
+      cursor: pointer;
+      transition: all 0.2s;
+      color: #00ff00;
+      white-space: pre-wrap;
+    }
+
+    .option-movement {
+      background-color: #000000;
+      border-left: none;
+      margin-bottom: 0;
+    }
+
+    .option-movement:hover {
+      background-color: #003300;
+      transform: scale(1.05);
+    }
+
+    .wasd-row {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .wasd-key {
+      min-width: 120px;
+      max-width: 200px;
+      text-align: center;
+    }
+
+    .wasd-spacer {
+      min-width: 120px;
+      max-width: 200px;
+    }
+
+    .option:hover {
+      background-color: #003300;
+      box-shadow: 0 0 10px rgba(0, 255, 0, 0.5);
+      transform: translateX(5px);
+    }
+
+    .option-number {
+      color: #00ff00;
+      font-weight: bold;
+      margin-right: 10px;
+    }
+
+    #game-over {
+      text-align: center;
+      padding: 30px;
+      background-color: #000000;
+      border: 1px solid #00ff00;
+      display: none;
+    }
+
+    #game-over h2 {
+      color: #00ff00;
+      font-size: 2em;
+      margin-bottom: 20px;
+      text-shadow: 0 0 10px rgba(0, 255, 0, 0.7);
+    }
+
+    #game-over-message {
+      color: #00ff00;
+      margin-bottom: 20px;
+      white-space: pre-wrap;
+    }
+
+    /* CRT effect */
+    body::before {
+      content: " ";
+      display: block;
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      right: 0;
+      background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.25) 50%),
+                  linear-gradient(90deg, rgba(255, 0, 0, 0.06), rgba(0, 255, 0, 0.02), rgba(0, 0, 255, 0.06));
+      z-index: 2;
+      background-size: 100% 2px, 3px 100%;
+      pointer-events: none;
+    }
+  </style>
+</body>
+</html>
